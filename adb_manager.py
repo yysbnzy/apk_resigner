@@ -500,7 +500,8 @@ class ADBManager:
                 
                 # 执行 pull
                 result = self._run(['pull', remote_path, str(local_path)], timeout=120)
-                if result[0] != 0:
+                if result[0] != 0 or not local_path.is_file() or local_path.stat().st_size == 0:
+                    shutil.rmtree(app_dir, ignore_errors=True)
                     return ExportResult(
                         package=package_name,
                         base_apk="",
@@ -516,7 +517,13 @@ class ADBManager:
             
             # 如果没有找到 base.apk，默认第一个为 base
             if not base_apk and paths:
-                base_apk = str(app_dir / Path(paths[0]).name)
+                candidate = app_dir / Path(paths[0]).name
+                if candidate.is_file():
+                    base_apk = str(candidate)
+            if not base_apk or not Path(base_apk).is_file():
+                shutil.rmtree(app_dir, ignore_errors=True)
+                return ExportResult(package=package_name, base_apk='', success=False,
+                                    error='导出结果缺少有效的 base APK，已清理不完整目录')
             
             return ExportResult(
                 package=package_name,
@@ -561,12 +568,24 @@ class ADBManager:
         local_paths = []
         errors = []
         for remote_path in sv_apk_paths:
-            local_path = output_dir / os.path.basename(remote_path)
+            package_name = ''
+            source_line = next((line for line in result[1].splitlines()
+                                if line.split('=', 1)[0].replace('package:', '', 1).strip() == remote_path), '')
+            if '=' in source_line:
+                package_name = source_line.rsplit('=', 1)[1].strip()
+            safe_package = re.sub(r'[^A-Za-z0-9_.-]+', '_', package_name) or 'unknown_package'
+            # 不同 SV 应用通常都叫 base.apk，必须按包名隔离，禁止覆盖。
+            target_dir = output_dir / safe_package
+            target_dir.mkdir(parents=True, exist_ok=True)
+            local_path = target_dir / os.path.basename(remote_path)
             pull_result = self._run(['pull', remote_path, str(local_path)], timeout=120)
-            if pull_result[0] == 0:
+            if pull_result[0] == 0 and local_path.is_file() and local_path.stat().st_size > 0:
                 local_paths.append(str(local_path))
             else:
-                errors.append(f"{remote_path}: {pull_result[2] or pull_result[1]}")
+                if local_path.exists() and local_path.stat().st_size == 0:
+                    local_path.unlink()
+                detail = pull_result[2] or pull_result[1] or 'ADB 返回成功但本地文件不存在或为空'
+                errors.append(f"{remote_path}: {detail}")
 
         return {
             'output_dir': str(output_dir),
@@ -577,14 +596,6 @@ class ADBManager:
             'errors': errors,
         }
 
-    def export_apk_simple(self, package_name: str, output_dir: Union[str, Path]) -> str:
-            return ExportResult(
-                package=package_name,
-                base_apk="",
-                success=False,
-                error=str(e)
-            )
-    
     def export_apk_simple(self, package_name: str, output_dir: Union[str, Path]) -> str:
         """
         简单导出：只导出 base APK，返回路径
@@ -610,7 +621,8 @@ class ADBManager:
         self._ensure_device_selected()
         
         result = self._run(['shell', 'pm', 'list', 'packages', package_name])
-        return result[0] == 0 and package_name in result[1]
+        installed = {line.strip().removeprefix('package:') for line in result[1].splitlines()}
+        return result[0] == 0 and package_name in installed
     
     def get_package_size(self, package_name: str) -> int:
         """获取应用大小（字节）"""
@@ -693,6 +705,23 @@ class ADBManager:
                 self.logger(cmd, "", str(e), -1)
             return -1, "", str(e)
     
+    def _run_bytes(self, subcmd: List[str], timeout: int = 120) -> Tuple[int, bytes, bytes]:
+        """执行二进制 ADB 命令，不做 UTF-8 解码，供 DER 等文件传输使用。"""
+        cmd = [str(item) for item in self.adb_cmd]
+        if self.selected_device and subcmd and subcmd[0] not in ('devices', 'version', 'connect', 'disconnect'):
+            cmd.extend(['-s', str(self.selected_device)])
+        cmd.extend(str(item) for item in subcmd)
+        try:
+            completed = subprocess.run(cmd, capture_output=True, timeout=timeout)
+            if self.logger:
+                self.logger(cmd, completed.stdout.decode('utf-8', errors='replace'),
+                            completed.stderr.decode('utf-8', errors='replace'), completed.returncode)
+            return completed.returncode, completed.stdout, completed.stderr
+        except subprocess.TimeoutExpired:
+            return -1, b'', f'命令超时 ({timeout}s)'.encode('utf-8')
+        except Exception as exc:
+            return -1, b'', str(exc).encode('utf-8', errors='replace')
+
     def __repr__(self) -> str:
         return f"ADBManager(adb={' '.join(self.adb_cmd)}, device={self.selected_device})"
 

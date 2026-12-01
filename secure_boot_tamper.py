@@ -250,7 +250,10 @@ def tamper_avb_chain(d, name):
 
 def do_tamper(path, strategy):
     fn = os.path.basename(path)
-    d = open(path, 'rb').read()
+    with open(path, 'rb') as source:
+        d = source.read()
+    if not d:
+        raise ValueError('目标文件为空，拒绝生成无效篡改文件')
     if strategy == 'qc_sig':
         v, desc = tamper_qc_sig(d)
     elif strategy == 'cert_auto':
@@ -398,10 +401,20 @@ class SecureBootTamperFrame(ttk.Frame):
             with open(out, 'wb') as f:
                 f.write(data)
             self.log(f'[OK] {os.path.basename(out)}\n     {desc}')
+            if item is None:
+                item = next((row for row in self.tree.get_children()
+                             if self.tree.item(row, 'values')[2] == path), None)
             if item:
                 self.tree.set(item, 'status', '已生成')
+            return True
         except Exception as exc:
             self.log(f'[FAIL] {path}: {exc}')
+            if item is None:
+                item = next((row for row in self.tree.get_children()
+                             if self.tree.item(row, 'values')[2] == path), None)
+            if item:
+                self.tree.set(item, 'status', '生成失败')
+            return False
 
     def gen_one(self, _event=None):
         sel = self.tree.selection()
@@ -412,16 +425,18 @@ class SecureBootTamperFrame(ttk.Frame):
             self._gen(path, sel[0])
 
     def gen_all(self):
-        count = 0
-        for paths in self.found.values():
-            for path in paths:
-                self._gen(path)
-                count += 1
-        if count == 0:
+        total = sum(len(paths) for paths in self.found.values())
+        if total == 0:
             messagebox.showinfo('提示', '未找到目标文件，请先扫描', parent=self)
+            return
+        succeeded = sum(1 for paths in self.found.values() for path in paths if self._gen(path))
+        failed = total - succeeded
+        self.log(f'—— 生成完成：成功 {succeeded} 个，失败 {failed} 个 ——')
+        message = f'成功生成 {succeeded} 个，失败 {failed} 个。'
+        if failed:
+            messagebox.showwarning('部分失败', message + '\n失败项请查看日志。', parent=self)
         else:
-            self.log(f'—— 共生成 {count} 个篡改文件 ——')
-            messagebox.showinfo('完成', f'已生成 {count} 个篡改文件，位于各源文件同目录', parent=self)
+            messagebox.showinfo('完成', message + '\n文件位于各源文件同目录。', parent=self)
 
 
 def main():

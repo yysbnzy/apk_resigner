@@ -97,7 +97,7 @@ class QuickSignReplacer:
         return output_apk
 
     def sign_apk(self, apk_path, keystore_path, alias="testkey", password="123456",
-                 v1_only=False):
+                 v1_only=False, scheme=None):
         """签名 APK"""
         apk_path = Path(apk_path)
         keystore_path = Path(keystore_path)
@@ -106,7 +106,11 @@ class QuickSignReplacer:
             print(f"[错误] 密钥库不存在: {keystore_path}")
             return False
 
-        if v1_only:
+        scheme = scheme or ('v1' if v1_only else 'v2+v3+v4')
+        enabled_schemes = set(scheme.split('+'))
+        if 'v4' in enabled_schemes:
+            enabled_schemes.update({'v2', 'v3'})
+        if scheme == 'v1' or v1_only:
             return self._sign_v1(apk_path, keystore_path, alias, password)
 
         print(f"[+] 签名 APK: {apk_path}")
@@ -117,6 +121,10 @@ class QuickSignReplacer:
             '--ks-key-alias', alias,
             '--ks-pass', f'pass:{password}',
             '--key-pass', f'pass:{password}',
+            '--v1-signing-enabled', 'false',
+            '--v2-signing-enabled', str('v2' in enabled_schemes).lower(),
+            '--v3-signing-enabled', str('v3' in enabled_schemes).lower(),
+            '--v4-signing-enabled', str('v4' in enabled_schemes).lower(),
             str(apk_path)
         ]
 
@@ -174,7 +182,10 @@ class QuickSignReplacer:
         ]
 
         try:
-            subprocess.run(cmd, capture_output=True, text=True, input=f"{password}\n")
+            result = subprocess.run(cmd, capture_output=True, text=True, input=f"{password}\n")
+            if result.returncode != 0 or not keystore_path.is_file() or keystore_path.stat().st_size == 0:
+                print(f"[错误] 密钥库生成失败: {result.stderr or result.stdout}")
+                return False
             print(f"[✓] 密钥库生成成功")
             return True
         except Exception as e:
@@ -182,7 +193,7 @@ class QuickSignReplacer:
             return False
 
     def quick_replace(self, original_apk, keystore_path=None, alias="testkey", 
-                     password="123456", v1_only=False):
+                     password="123456", v1_only=False, scheme="v2+v3+v4"):
         """快速替换签名流程"""
         original_apk = Path(original_apk)
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -190,7 +201,8 @@ class QuickSignReplacer:
         # 1. 生成密钥（如果没有提供）
         if keystore_path is None:
             keystore_path = self.work_dir / f"test_keystore_{timestamp}.jks"
-            self.generate_keystore(keystore_path, alias, password)
+            if not self.generate_keystore(keystore_path, alias, password):
+                return None
         else:
             keystore_path = Path(keystore_path)
 
@@ -207,12 +219,15 @@ class QuickSignReplacer:
             return None
 
         # 5. 签名
-        if not self.sign_apk(aligned_apk, keystore_path, alias, password, v1_only=v1_only):
+        if not self.sign_apk(aligned_apk, keystore_path, alias, password, v1_only=v1_only, scheme=scheme):
             return None
 
         # 6. 输出最终文件到 APK 同级目录，方便查找
         final_apk = original_apk.parent / f"{original_apk.stem}_quick_sign_{timestamp}.apk"
-        shutil.copy(aligned_apk, final_apk)
+        shutil.copy2(aligned_apk, final_apk)
+        idsig = Path(str(aligned_apk) + '.idsig')
+        if idsig.exists():
+            shutil.copy2(idsig, Path(str(final_apk) + '.idsig'))
 
         print(f"\n[✓] 快速签名替换完成！")
         print(f"    最终 APK: {final_apk}")

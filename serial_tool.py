@@ -6,6 +6,7 @@ import base64
 import marshal
 import types
 import zlib
+from pathlib import Path
 import tkinter as tk
 from tkinter import ttk
 from serial.tools import list_ports
@@ -588,3 +589,108 @@ class SerialToolFrame(ttk.Frame):
             self.backend.on_closing()
         except (tk.TclError, RuntimeError):
             pass
+
+# ── 嵌入运行环境修复：固定用户数据目录，后台线程不直接访问 Tk ──
+import os
+import threading
+import time
+from contextlib import contextmanager
+from tkinter import messagebox
+
+_SERIAL_DATA_DIR = Path(os.environ.get('LOCALAPPDATA') or Path.home()) / 'APK-Signer-Tool' / 'serial'
+_SERIAL_DATA_DIR.mkdir(parents=True, exist_ok=True)
+_original.__file__ = str(_SERIAL_DATA_DIR / 'serial_runtime.py')
+_config_cwd_lock = threading.Lock()
+
+
+@contextmanager
+def _serial_config_cwd():
+    """原程序使用相对配置路径，仅在主线程读写时临时切换目录。"""
+    previous = os.getcwd()
+    with _config_cwd_lock:
+        os.chdir(_SERIAL_DATA_DIR)
+        try:
+            yield
+        finally:
+            os.chdir(previous)
+
+
+def _snapshot_serial_send_options(self):
+    self._send_text_snapshot = self.text_send.get('1.0', tk.END).strip()
+    self._hex_send_snapshot = bool(self.var_hex_send.get())
+    self._flowctrl_snapshot = self.var_flowctrl.get()
+
+
+def _safe_send_single(self, txt):
+    if not self.ser or not self.ser.is_open:
+        return False
+    try:
+        if getattr(self, '_hex_send_snapshot', False):
+            data = bytes.fromhex(txt.replace(' ', '').replace(',', ''))
+            display_txt = txt
+        else:
+            send_txt = txt if txt.endswith('\n') else txt.rstrip('\n') + '\r\n'
+            data = send_txt.encode('utf-8')
+            display_txt = send_txt.strip()
+        if getattr(self, '_flowctrl_snapshot', '') != 'RTS-CTS':
+            self.ser.setRTS(False)
+        written = self.ser.write(data)
+        self.ser.flush()
+        if written > 0:
+            self.root.after(0, lambda text=display_txt: self.log_main(f'[发送] {text}'))
+            return True
+        return False
+    except Exception as exc:
+        self.root.after(0, lambda msg=str(exc): self.log_main(f'[发送失败] {msg}'))
+        return False
+
+
+def _safe_send_once(self):
+    if threading.current_thread() is threading.main_thread():
+        _snapshot_serial_send_options(self)
+    if not self.ser or not self.ser.is_open:
+        self.root.after(0, lambda: messagebox.showwarning('提示', '请先打开串口'))
+        return
+    raw = getattr(self, '_send_text_snapshot', '')
+    if raw:
+        self._send_single(raw)
+
+
+def _safe_cycle_worker(self):
+    while self.cycle_send_running:
+        if not self.is_running:
+            return
+        self.send_once()
+        time.sleep(self.cycle_interval / 1000)
+
+
+def _with_send_snapshot(method):
+    def wrapper(self, *args, **kwargs):
+        _snapshot_serial_send_options(self)
+        return method(self, *args, **kwargs)
+    return wrapper
+
+
+_original_start_send_list = _OriginalSerialDebugTool.start_send_list
+_original_toggle_cycle = _OriginalSerialDebugTool.toggle_cycle
+_original_save_config = _OriginalSerialDebugTool.save_config
+_original_load_config = _OriginalSerialDebugTool.load_config
+
+
+def _safe_save_config(self):
+    with _serial_config_cwd():
+        return _original_save_config(self)
+
+
+def _safe_load_config(self):
+    with _serial_config_cwd():
+        return _original_load_config(self)
+
+
+_OriginalSerialDebugTool.start_send_list = _with_send_snapshot(_original_start_send_list)
+_OriginalSerialDebugTool.toggle_cycle = _with_send_snapshot(_original_toggle_cycle)
+_OriginalSerialDebugTool._send_single = _safe_send_single
+_OriginalSerialDebugTool.send_once = _safe_send_once
+_OriginalSerialDebugTool._cycle_worker = _safe_cycle_worker
+_OriginalSerialDebugTool.save_config = _safe_save_config
+_OriginalSerialDebugTool.load_config = _safe_load_config

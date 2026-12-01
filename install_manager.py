@@ -299,7 +299,8 @@ class InstallManager:
     def install_uninstall_then_install(
         self,
         package_name: str,
-        apk_path: Union[str, Path]
+        apk_path: Union[str, Path],
+        splits: Optional[List[str]] = None
     ) -> InstallResult:
         """
         卸载原应用后安装（清除数据）
@@ -325,12 +326,15 @@ class InstallManager:
             # 1. 卸载
             uninstall_result = self._run_adb(['uninstall', package_name])
             if uninstall_result[0] != 0 and 'Success' not in uninstall_result[1]:
-                # 卸载失败但继续尝试安装
-                pass
+                detail = (uninstall_result[2] or uninstall_result[1] or '未知错误').strip()
+                return InstallResult(success=False, status='other',
+                                     message=f'卸载失败，已停止安装（未执行覆盖安装）: {detail}',
+                                     raw_output=detail)
             
-            # 2. 安装
+            # 2. 卸载成功后安装完整 APK 集。
+            if splits:
+                return self._install_multiple(apk_path, splits, reinstall=False)
             install_result = self._run_install(['install', str(apk_path)])
-            
             return self._parse_result(install_result, 'uninstall_then_install', str(apk_path))
         
         except Exception as e:
@@ -401,8 +405,10 @@ class InstallManager:
         cmd.append(str(base_apk))
         for split in split_apks:
             split_path = Path(split)
-            if split_path.exists():
-                cmd.append(str(split_path))
+            if not split_path.is_file() or split_path.stat().st_size == 0:
+                return InstallResult(success=False, status='invalid_apk',
+                                     message=f'Split APK 不存在或为空，已取消整组安装: {split_path}')
+            cmd.append(str(split_path))
         
         result = self._run_install(cmd)
         return self._parse_result(result, 'install_multiple', str(base_apk))

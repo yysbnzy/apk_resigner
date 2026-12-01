@@ -10,18 +10,21 @@ import io
 import zipfile
 import hashlib
 import struct
+import shlex
 from pathlib import Path
 from datetime import datetime, timedelta
 from typing import List, Dict, Optional, Tuple
 from dataclasses import dataclass, field
 
 # 证书解析依赖
+CRYPTO_IMPORT_ERROR = ""
 try:
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes
     CRYPTO_AVAILABLE = True
-except ImportError:
+except ImportError as exc:
     CRYPTO_AVAILABLE = False
+    CRYPTO_IMPORT_ERROR = str(exc)
 
 
 @dataclass
@@ -61,7 +64,7 @@ class CertificateInfo:
         """状态图标"""
         if self.is_expired:
             return "[错误]"
-        if self.is_expiring_soon():
+        if self.is_expiring_soon:
             return "警告:️"
         return "[OK]"
 
@@ -70,7 +73,7 @@ class CertificateInfo:
         """状态文本"""
         if self.is_expired:
             return "已过期"
-        if self.is_expiring_soon():
+        if self.is_expiring_soon:
             return f"即将过期 ({(self.not_after - datetime.now()).days}天)"
         return "正常"
 
@@ -108,11 +111,13 @@ class APKCertInfo:
     @property
     def has_expiring_soon(self) -> bool:
         """是否有证书即将过期"""
-        return any(c.is_expiring_soon() for c in self.certificates)
+        return any(c.is_expiring_soon for c in self.certificates)
 
     @property
     def overall_status_icon(self) -> str:
-        """整体状态"""
+        """整体状态；无证书或解析错误不得显示为正常。"""
+        if self.error or not self.certificates:
+            return "[?]"
         if self.has_expired:
             return "[错误]"
         if self.has_expiring_soon:
@@ -161,6 +166,7 @@ class CertScanner:
         self.work_dir = Path(work_dir)
         self.work_dir.mkdir(parents=True, exist_ok=True)
         self._available = CRYPTO_AVAILABLE
+        self.last_errors: List[str] = []
 
     def is_available(self) -> bool:
         return self._available
@@ -168,6 +174,7 @@ class CertScanner:
     def scan_apk(self, apk_path: str) -> APKCertInfo:
         """扫描单个APK证书"""
         apk_path = Path(apk_path)
+        self.last_errors = []
         info = APKCertInfo(
             apk_path=str(apk_path),
             apk_name=apk_path.name,
@@ -271,8 +278,12 @@ class CertScanner:
                 info.v2_present = v2
                 info.v3_present = v3
                 info.v4_present = v4
-            except Exception:
-                pass
+            except Exception as exc:
+                self.last_errors.append(f"APK Signing Block 解析失败: {exc}")
+                info.error = self.last_errors[-1]
+
+        # V4 签名保存在同名 .idsig 旁文件中，不属于 APK Signing Block。
+        info.v4_present = Path(str(apk_path) + '.idsig').is_file()
 
         # 构建签名方案字符串
         schemes = []
@@ -286,79 +297,78 @@ class CertScanner:
             schemes.append("V4")
         info.signing_scheme = "+".join(schemes) if schemes else "无签名"
 
-    def _check_apk_signing_block(self, apk_path: Path) -> Tuple[bool, bool, bool]:
-        """检查APK Signing Block中是否存在V2/V3/V4签名"""
-        with open(apk_path, 'rb') as f:
-            # 读取CD偏移量（文件末尾22字节之前）
-            f.seek(-22, 2)  # 跳到EOCD前
-            # 查找EOCD签名
+    @staticmethod
+    def _read_length_prefixed(data: bytes, offset: int, length_size: int = 4) -> Tuple[bytes, int]:
+        """读取 APK 签名结构中的 little-endian 长度前缀字段。"""
+        if offset < 0 or offset + length_size > len(data):
+            raise ValueError('长度前缀越界')
+        size = int.from_bytes(data[offset:offset + length_size], 'little')
+        start = offset + length_size
+        end = start + size
+        if end > len(data):
+            raise ValueError('字段长度越界')
+        return data[start:end], end
+
+    def _read_apk_signing_blocks(self, apk_path: Path) -> Dict[int, bytes]:
+        """定位 EOCD 并完整解析 Signing Block 的全部 ID-Value 对。"""
+        with apk_path.open('rb') as f:
             f.seek(0, 2)
             file_size = f.tell()
-            
-            # 搜索EOCD (PK\x05\x06)
-            f.seek(-22, 2)
-            data = f.read(22)
-            if not data.endswith(b'PK\x05\x06'):
-                # 需要搜索EOCD
-                f.seek(0, 2)
-                for offset in range(min(file_size, 65535 + 22), 0, -1):
-                    f.seek(-offset, 2)
-                    if f.read(4) == b'PK\x05\x06':
-                        break
-                else:
-                    return False, False, False
-            else:
-                f.seek(-22, 2)
-            
-            # 读取CD偏移量（EOCD偏移16字节）
-            f.seek(16, 1)
-            cd_offset = struct.unpack('<I', f.read(4))[0]
-            
-            # 检查APK Signing Block是否存在（在CD偏移量之前）
-            if cd_offset < 32:
-                return False, False, False
-            
-            f.seek(cd_offset - 24, 0)  # 24 = 8(size) + 16(magic)
-            block_size_data = f.read(8)
-            if len(block_size_data) < 8:
-                return False, False, False
-            
-            block_size = struct.unpack('<Q', block_size_data)[0]
-            magic = f.read(16)
-            
-            if magic != self.APK_SIG_BLOCK_MAGIC:
-                return False, False, False
-            
-            # 读取Signing Block内容
-            f.seek(cd_offset - block_size - 8, 0)
-            block_data = f.read(block_size - 24)  # 减去两个size字段和magic
-            
-            # 解析ID-Value对
-            v2 = False
-            v3 = False
-            v4 = False
-            pos = 0
-            while pos < len(block_data):
-                if pos + 8 > len(block_data):
+            if file_size < 22:
+                return {}
+            tail_size = min(file_size, 65535 + 22)
+            f.seek(file_size - tail_size)
+            tail = f.read(tail_size)
+
+            eocd_pos = -1
+            search_from = len(tail) - 22
+            while search_from >= 0:
+                candidate = tail.rfind(b'PK\x05\x06', 0, search_from + 4)
+                if candidate < 0:
                     break
-                pair_size = struct.unpack('<Q', block_data[pos:pos+8])[0]
-                if pair_size < 4 or pos + pair_size > len(block_data):
+                comment_length = struct.unpack_from('<H', tail, candidate + 20)[0]
+                if candidate + 22 + comment_length == len(tail):
+                    eocd_pos = candidate
                     break
-                id_value = block_data[pos+8:pos+8+pair_size-4]
-                if len(id_value) < 4:
-                    break
-                block_id = struct.unpack('<I', id_value[:4])[0]
-                
-                if block_id == self.APK_SIGNATURE_SCHEME_V2_BLOCK_ID:
-                    v2 = True
-                elif block_id == self.APK_SIGNATURE_SCHEME_V3_BLOCK_ID:
-                    v3 = True
-                elif block_id == self.APK_SIGNATURE_SCHEME_V4_BLOCK_ID:
-                    v4 = True
-                
-                pos += 8 + pair_size - 4
-            
-            return v2, v3, v4
+                search_from = candidate - 1
+            if eocd_pos < 0:
+                return {}
+
+            cd_offset = struct.unpack_from('<I', tail, eocd_pos + 16)[0]
+            if cd_offset < 32 or cd_offset > file_size:
+                return {}
+            f.seek(cd_offset - 24)
+            footer = f.read(24)
+            if len(footer) != 24 or footer[8:] != self.APK_SIG_BLOCK_MAGIC:
+                return {}
+            block_size = struct.unpack_from('<Q', footer, 0)[0]
+            if block_size < 24 or block_size + 8 > cd_offset:
+                raise ValueError('APK Signing Block 长度无效')
+            block_start = cd_offset - block_size - 8
+            f.seek(block_start)
+            if struct.unpack('<Q', f.read(8))[0] != block_size:
+                raise ValueError('APK Signing Block 首尾长度不一致')
+            pair_data = f.read(block_size - 24)
+
+        blocks: Dict[int, bytes] = {}
+        pos = 0
+        while pos < len(pair_data):
+            if pos + 8 > len(pair_data):
+                raise ValueError('ID-Value 长度字段不完整')
+            pair_size = struct.unpack_from('<Q', pair_data, pos)[0]
+            pair_end = pos + 8 + pair_size
+            if pair_size < 4 or pair_end > len(pair_data):
+                raise ValueError('ID-Value 对长度无效')
+            block_id = struct.unpack_from('<I', pair_data, pos + 8)[0]
+            blocks[block_id] = pair_data[pos + 12:pair_end]
+            pos = pair_end
+        return blocks
+
+    def _check_apk_signing_block(self, apk_path: Path) -> Tuple[bool, bool, bool]:
+        """检查 V2/V3；V4 由 scan_apk 在外部 .idsig 中检测。"""
+        blocks = self._read_apk_signing_blocks(apk_path)
+        return (self.APK_SIGNATURE_SCHEME_V2_BLOCK_ID in blocks,
+                self.APK_SIGNATURE_SCHEME_V3_BLOCK_ID in blocks, False)
 
     def _extract_v1_certs(self, info: APKCertInfo):
         """提取V1签名证书"""
@@ -378,15 +388,42 @@ class CertScanner:
                     if cert:
                         cert.index = len(info.certificates) + 1
                         info.certificates.append(cert)
-                except Exception as e:
-                    pass  # 忽略解析失败的证书
+                except Exception as exc:
+                    self.last_errors.append(f"V1 证书 {name} 解析失败: {exc}")
 
     def _extract_v2_v3_certs(self, info: APKCertInfo):
-        """提取V2/V3签名证书（简化版，提取证书块）"""
-        # V2/V3证书提取较为复杂，需要完整解析APK Signing Block
-        # 这里标记为V2/V3存在，但证书详情通过keytool/apksigner获取
-        # 实际实现中，可以调用外部工具或完整实现解析
-        pass
+        """解析 V2/V3 signer → signed data → certificates 中的 DER 证书。"""
+        blocks = self._read_apk_signing_blocks(Path(info.apk_path))
+        seen = {cert.sha256 for cert in info.certificates if cert.sha256}
+        for block_id in (self.APK_SIGNATURE_SCHEME_V2_BLOCK_ID,
+                         self.APK_SIGNATURE_SCHEME_V3_BLOCK_ID):
+            value = blocks.get(block_id)
+            if value is None:
+                continue
+            try:
+                signers_data, _ = self._read_length_prefixed(value, 0)
+                signer_pos = 0
+                while signer_pos < len(signers_data):
+                    signer, signer_pos = self._read_length_prefixed(signers_data, signer_pos)
+                    signed_data, field_pos = self._read_length_prefixed(signer, 0)
+                    _signatures, field_pos = self._read_length_prefixed(signer, field_pos)
+                    _public_key, field_pos = self._read_length_prefixed(signer, field_pos)
+                    _digests, signed_pos = self._read_length_prefixed(signed_data, 0)
+                    certificates, signed_pos = self._read_length_prefixed(signed_data, signed_pos)
+                    cert_pos = 0
+                    while cert_pos < len(certificates):
+                        cert_der, cert_pos = self._read_length_prefixed(certificates, cert_pos)
+                        cert = self._parse_certificate(cert_der)
+                        if cert and cert.sha256 not in seen:
+                            cert.index = len(info.certificates) + 1
+                            info.certificates.append(cert)
+                            seen.add(cert.sha256)
+            except Exception as exc:
+                scheme = 'V2' if block_id == self.APK_SIGNATURE_SCHEME_V2_BLOCK_ID else 'V3'
+                self.last_errors.append(f"{scheme} 证书解析失败: {exc}")
+
+        if (info.v2_present or info.v3_present) and not info.certificates:
+            info.error = 'V2/V3 签名存在，但证书提取失败；请查看扫描诊断。'
 
     def _parse_certificate(self, cert_data: bytes) -> Optional[CertificateInfo]:
         """解析X.509证书"""
@@ -581,6 +618,7 @@ class RootCertScanner:
         self.work_dir = Path(work_dir)
         self.work_dir.mkdir(parents=True, exist_ok=True)
         self._available = CRYPTO_AVAILABLE
+        self.last_errors: List[str] = []
     
     def is_available(self) -> bool:
         return self._available
@@ -590,6 +628,7 @@ class RootCertScanner:
         if not self.adb_manager or not self.adb_manager.selected_device:
             raise RuntimeError("ADB设备未连接")
         
+        self.last_errors = []
         # 从根目录递归搜索证书文件
         all_cert_files = self._find_cert_files_from_root()
         
@@ -612,82 +651,75 @@ class RootCertScanner:
             try:
                 # 提取到本地临时目录
                 filename = Path(remote_path).name
-                local_path = temp_dir / filename
-                
-                # 避免文件名冲突（不同路径同名文件）
-                counter = 1
-                original_local = local_path
-                while local_path.exists():
-                    local_path = original_local.parent / f"{original_local.stem}_{counter}{original_local.suffix}"
-                    counter += 1
+                path_hash = hashlib.sha256(remote_path.encode('utf-8')).hexdigest()[:12]
+                local_path = temp_dir / f"{path_hash}_{filename}"
                 
                 # 尝试使用 adb pull 提取
                 rc, stdout, stderr = self.adb_manager._run(['pull', remote_path, str(local_path)])
                 
                 if rc != 0 or not local_path.exists():
-                    # pull 失败，尝试使用 root 权限读取
-                    rc, stdout, stderr = self.adb_manager._run(['shell', f'su -c cat {remote_path}'])
-                    if rc != 0 or not stdout:
-                        # 再尝试 run-as
-                        rc, stdout, stderr = self.adb_manager._run(['shell', f'run-as com.android.shell cat {remote_path}'])
-                        if rc != 0 or not stdout:
-                            continue
-                    # 将内容写入本地文件
-                    local_path.write_bytes(stdout.encode('utf-8'))
+                    # exec-out + bytes 保持 DER 原始字节，禁止 UTF-8 替换转码。
+                    quoted_path = shlex.quote(remote_path)
+                    rc, cert_bytes, stderr_bytes = self.adb_manager._run_bytes(
+                        ['exec-out', f'su -c \"cat {quoted_path}\"'])
+                    if rc != 0 or not cert_bytes:
+                        self.last_errors.append(
+                            f"证书提取失败 {remote_path}: {stderr_bytes.decode('utf-8', errors='replace')}")
+                        continue
+                    local_path.write_bytes(cert_bytes)
                 
                 # 解析本地证书文件
                 cert_info = self._parse_cert_file(local_path, filename)
+                if not cert_info:
+                    self.last_errors.append(f'证书格式无法解析: {remote_path}')
                 if cert_info:
                     cert_info.filename = f"{remote_path} ({filename})"
                     results.append(cert_info)
                     
-            except Exception as e:
-                # 解析失败但继续扫描其他证书
+            except Exception as exc:
+                self.last_errors.append(f"证书扫描失败 {remote_path}: {exc}")
                 continue
         
         return results
     
     def _find_cert_files_from_root(self) -> List[str]:
-        """从根目录递归搜索证书文件"""
+        """扫描 Android 实际证书目录；单目录权限失败不丢弃其他结果。"""
+        search_paths = [
+            '/system/etc/security/cacerts',
+            '/apex/com.android.conscrypt/cacerts',
+            '/vendor/etc/security/cacerts',
+            '/product/etc/security/cacerts',
+            '/data/misc/keychain/cacerts-added',
+            '/etc/security/cacerts',
+        ]
         all_files = []
-        
-        # 方法1: 直接从根目录扫描（最全面）
-        files = self._run_find("/")
-        if files:
-            return files
-        
-        # 方法2: 如果根目录扫描失败，分步扫描关键分区
-        for search_path in ["/system", "/vendor", "/data", "/etc", "/product", "/oem"]:
+        for search_path in search_paths:
             try:
-                files = self._run_find(search_path)
-                all_files.extend(files)
-            except Exception:
-                continue
-        
-        return all_files
-    
+                all_files.extend(self._run_find(search_path))
+            except Exception as exc:
+                self.last_errors.append(f'目录搜索失败 {search_path}: {exc}')
+
+        # 常见目录完全无结果时才全盘兜底，避免每次扫描都遍历整个根分区。
+        if not all_files:
+            all_files.extend(self._run_find('/'))
+        return list(dict.fromkeys(all_files))
+
     def _run_find(self, search_path: str) -> List[str]:
-        """执行 find 命令搜索证书文件"""
+        """执行 find；保留权限错误发生前已经输出到 stdout 的有效路径。"""
         if not hasattr(self.adb_manager, '_run'):
             return []
-        
-        # 构建 find 命令
-        # find /path -name "*.0" -type f 2>/dev/null
-        find_cmd = f'find {search_path} -name "*.0" -type f 2>/dev/null'
-        
+        quoted_path = shlex.quote(search_path)
+        find_cmd = (f'find {quoted_path} -type f '
+                    r'\( -name "*.0" -o -name "*.pem" -o -name "*.crt" \) 2>/dev/null')
         rc, stdout, stderr = self.adb_manager._run(['shell', find_cmd])
-        
-        if rc != 0 or not stdout:
-            return []
-        
-        files = []
-        for line in stdout.strip().split('\n'):
-            line = line.strip()
-            if line and line.endswith('.0'):
-                files.append(line)
-        
+        files = [line.strip() for line in stdout.splitlines()
+                 if line.strip().lower().endswith(('.0', '.pem', '.crt'))]
+        if rc != 0:
+            detail = (stderr or '').strip()
+            if detail:
+                self.last_errors.append(f'目录搜索返回 {rc}: {search_path}: {detail}')
         return files
-    
+
     def _parse_cert_file(self, local_path: Path, filename: str) -> Optional[CertificateInfo]:
         """解析本地证书文件"""
         if not CRYPTO_AVAILABLE:

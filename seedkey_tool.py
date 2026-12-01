@@ -67,27 +67,34 @@ def calc(seed_hex, key_hex, algo, cmac_output='完整 16 字节'):
     seed = bytes.fromhex(seed_hex)
     key = bytes.fromhex(key_hex)
 
-    from Crypto.Cipher import AES, DES, DES3
+    # 复用 EXE 已内置的 cryptography，避免额外依赖 PyCryptodome。
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
     if algo == 'AES-128 CMAC':
-        from Crypto.Hash import CMAC
-        cmac = CMAC.new(key, ciphermod=AES)
+        from cryptography.hazmat.primitives.cmac import CMAC
+        cmac = CMAC(algorithms.AES(key))
         cmac.update(seed)
-        result = cmac.digest()[:CMAC_OUTPUT_MODES[cmac_output]]
+        result = cmac.finalize()[:CMAC_OUTPUT_MODES[cmac_output]]
     else:
         if not seed:
             raise ValueError('Seed 不能为空')
         if algo.startswith('AES'):
             block_size = 16
-            mode = AES.MODE_CBC if algo.startswith('AES-128 CBC') else AES.MODE_ECB
-            kwargs = {'iv': bytes(16)} if mode == AES.MODE_CBC else {}
-            cipher = AES.new(key, mode, **kwargs)
+            algorithm = algorithms.AES(key)
+            mode = modes.CBC(bytes(16)) if algo.startswith('AES-128 CBC') else modes.ECB()
         else:
             block_size = 8
-            cipher = DES3.new(key, DES3.MODE_ECB) if algo == '3DES ECB' else DES.new(key, DES.MODE_ECB)
+            try:
+                from cryptography.hazmat.decrepit.ciphers.algorithms import TripleDES
+            except ImportError:
+                TripleDES = algorithms.TripleDES
+            # 新版 cryptography 已移除单 DES；3DES-EDE 使用 K1/K1/K1 与单 DES 完全等价。
+            algorithm = TripleDES(key) if algo == '3DES ECB' else TripleDES(key * 3)
+            mode = modes.ECB()
         if len(seed) % block_size:
             raise ValueError(f'{algo} 的 Seed 长度必须是 {block_size} 字节的整数倍（不自动填充）')
-        result = cipher.encrypt(seed)
+        encryptor = Cipher(algorithm, mode).encryptor()
+        result = encryptor.update(seed) + encryptor.finalize()
     return '27 02 ' + ' '.join(f'{b:02X}' for b in result)
 
 
@@ -171,13 +178,17 @@ class SeedKeyFrame(ttk.Frame):
     def recalc(self, *_args):
         seed = self.var_seed.get().strip()
         key = self.var_key.get().strip()
-        if not seed or not key:
+        if not key or (not seed and self.var_algo.get() != 'AES-128 CMAC'):
             self.var_out.set('')
             return
         try:
             self.var_out.set(calc(seed, key, self.var_algo.get(), self.var_cmac_output.get()))
-        except Exception:
+            algo = self.var_algo.get()
+            block = '任意长度 Seed' if algo == 'AES-128 CMAC' else f'Seed 长度须为 {16 if algo.startswith("AES") else 8} 字节整数倍'
+            self.var_status.set(f'{algo}：Key {KEY_LEN[algo]} 字节，{block}')
+        except Exception as exc:
             self.var_out.set('')
+            self.var_status.set(f'输入错误：{exc}')
 
     def copy(self):
         value = self.var_out.get()

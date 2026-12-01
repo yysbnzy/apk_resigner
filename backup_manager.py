@@ -117,8 +117,12 @@ class BackupManager:
             self.backup_root = Path.home() / "apk_resign_work" / "backups"
         
         self.backup_root.mkdir(parents=True, exist_ok=True)
+
+    @staticmethod
+    def warn(message):
+        print(f'[WARN] {message}')
     
-    def _validate_apk_file(self, apk_path: Union[str, Path]) -> tuple[bool, str]:
+    def _validate_apk_file(self, apk_path: Union[str, Path], require_dex: bool = True) -> tuple[bool, str]:
         """
         验证 APK 文件是否有效
         
@@ -140,13 +144,16 @@ class BackupManager:
         try:
             with zipfile.ZipFile(apk_path, 'r') as zf:
                 # 检查是否包含 AndroidManifest.xml
+                damaged = zf.testzip()
+                if damaged:
+                    return False, f"ZIP CRC 校验失败: {damaged}"
                 namelist = zf.namelist()
                 if 'AndroidManifest.xml' not in namelist:
                     return False, f"缺少 AndroidManifest.xml: {apk_path}"
                 
                 # 检查是否包含 classes.dex
                 has_dex = any(name.endswith('.dex') for name in namelist)
-                if not has_dex:
+                if require_dex and not has_dex:
                     return False, f"缺少 classes.dex: {apk_path}"
         except zipfile.BadZipFile:
             return False, f"不是有效的 ZIP/APK 文件: {apk_path}"
@@ -187,7 +194,7 @@ class BackupManager:
         # 4. 检查 split APKs
         for split_name in manifest.get('splits', []):
             split_path = backup_dir / split_name
-            is_valid, error = self._validate_apk_file(split_path)
+            is_valid, error = self._validate_apk_file(split_path, require_dex=False)
             if not is_valid:
                 return False, f"split APK 验证失败 [{split_name}]: {error}"
         
@@ -255,17 +262,21 @@ class BackupManager:
             splits = []
             for split_src in apk_paths.get('splits', []):
                 split_src = Path(split_src)
-                if split_src.exists():
-                    # 验证 split APK
-                    is_valid, error = self._validate_apk_file(split_src)
-                    if not is_valid:
-                        self.warn(f"Split APK 验证失败，跳过: {split_src} - {error}")
-                        continue
-                    
-                    split_dst = backup_dir / split_src.name
-                    shutil.copy2(split_src, split_dst)
-                    splits.append(split_dst.name)
-                    total_size += split_dst.stat().st_size
+                is_valid, error = self._validate_apk_file(split_src, require_dex=False)
+                if not is_valid:
+                    shutil.rmtree(backup_dir, ignore_errors=True)
+                    return BackupResult(False, "", f"Split APK 验证失败，已取消整组备份: {split_src} - {error}")
+                split_dst = backup_dir / split_src.name
+                if split_dst.exists():
+                    shutil.rmtree(backup_dir, ignore_errors=True)
+                    return BackupResult(False, "", f"Split APK 重名，已取消整组备份: {split_dst.name}")
+                shutil.copy2(split_src, split_dst)
+                is_valid, error = self._validate_apk_file(split_dst, require_dex=False)
+                if not is_valid:
+                    shutil.rmtree(backup_dir, ignore_errors=True)
+                    return BackupResult(False, "", f"Split APK 复制后验证失败: {error}")
+                splits.append(split_dst.name)
+                total_size += split_dst.stat().st_size
             
             # 5. 创建 manifest.json
             manifest = {
@@ -510,7 +521,7 @@ class BackupManager:
             if not install_manager:
                 valid_splits = []
                 for split in backup.splits:
-                    is_valid, _ = self._validate_apk_file(split)
+                    is_valid, _ = self._validate_apk_file(split, require_dex=False)
                     if is_valid:
                         valid_splits.append(split)
                 return RestoreResult(
@@ -519,14 +530,13 @@ class BackupManager:
                     install_output=f"base={base_apk}, splits={valid_splits}"
                 )
             
-            # 5. 过滤有效的 split APKs
+            # 5. 再次整组校验；任何 Split 异常都禁止还原。
             valid_splits = []
             for split in backup.splits:
-                is_valid, error = self._validate_apk_file(split)
-                if is_valid:
-                    valid_splits.append(split)
-                else:
-                    self.warn(f"Split APK 验证失败，跳过: {split} - {error}")
+                is_valid, error = self._validate_apk_file(split, require_dex=False)
+                if not is_valid:
+                    return RestoreResult(False, f"Split APK 验证失败，已取消整组还原: {split} - {error}")
+                valid_splits.append(split)
             
             # 6. 使用 InstallManager 安装
             result = install_manager.install_overwrite(
@@ -592,14 +602,8 @@ class BackupManager:
         if package_name:
             backups = self.list_backups(package_name)
         else:
-            # 获取所有备份
-            backups = []
-            for pkg_dir in self.backup_root.iterdir():
-                if pkg_dir.is_dir():
-                    parts = pkg_dir.name.rsplit('_', 2)
-                    if len(parts) >= 3:
-                        pkg = '_'.join(parts[:-2])
-                        backups.extend(self.list_backups(pkg))
+            # 直接读取一次；按目录反复 list_backups 会重复累计同一包的全部备份。
+            backups = self.list_backups()
         
         # 按包名分组
         from collections import defaultdict
